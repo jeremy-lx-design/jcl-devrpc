@@ -2,7 +2,7 @@
 
 Device management RPC: JSON over a BLE GATT service and signed MQTT messages, with adoption and HMAC authentication.
 
-Device side (ESP-IDF + NimBLE): GATT RX/TX characteristics with framing for any MTU, a fixed pool of request slots (no heap after init), adoption into a system (id + 32-byte key), HMAC-SHA256 challenge auth over BLE, signed MQTT envelopes with replay protection, built-in methods (info, adopt, auth, identify, reboot, factory_reset) and a registration API for the rest. Host side (portable C + cJSON): signed envelope builder and SHA-256 / HMAC. `jcl_rpc_proto.h` is the wire protocol both sides share.
+Device side (ESP-IDF + NimBLE): GATT RX/TX characteristics with framing for any MTU, a fixed pool of request slots (no heap after init), adoption into a system (id + 32-byte key), HMAC-SHA256 challenge auth over BLE, signed MQTT envelopes with replay protection (and `jcl_rpc_sign` to send them to other devices of the system), built-in methods (info, adopt, auth, identify, reboot, factory_reset) and a registration API for the rest. Host side (portable C + cJSON): signed envelope builder and SHA-256 / HMAC. `jcl_rpc_proto.h` is the wire protocol both sides share.
 
 Part of the jcl libraries (category: Device management). Used by [ble-tracking](https://github.com/jeremy-lx-design/ble-tracking).
 

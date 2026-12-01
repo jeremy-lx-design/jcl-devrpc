@@ -376,6 +376,12 @@ static void hmac_sha256(const uint8_t *key, size_t klen, const uint8_t *msg, siz
     memset(pad, 0, sizeof(pad));
 }
 
+bool jcl_rpc_sign(const char *msg, size_t len, uint8_t mac[32]) {
+    if (!s_cfg || !s_cfg->adopted()) return false;
+    hmac_sha256(s_cfg->key(), JCL_RPC_KEY_LEN, (const uint8_t *)msg, len, mac);
+    return true;
+}
+
 bool jcl_rpc_get_int(const jr_t *r, int p, const char *key, int32_t lo, int32_t hi, int32_t *out, bool *bad) {
     int i = jr_find(r, p, key);
     if (i < 0) {

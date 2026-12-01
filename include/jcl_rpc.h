@@ -87,6 +87,12 @@ void jcl_rpc_on_disconnect(uint16_t conn);
 /* Queue a signed envelope received over MQTT. False if busy / too large. */
 bool jcl_rpc_submit_mqtt(const char *data, size_t len);
 
+/*
+ * Sign a request for another device of the same system (MQTT envelope "mac"):
+ * HMAC-SHA256(system key, msg). False if not adopted.
+ */
+bool jcl_rpc_sign(const char *msg, size_t len, uint8_t mac[32]);
+
 /* Helpers for methods. */
 bool jcl_rpc_from_hex(const char *s, uint8_t *out, size_t n);
 bool jcl_rpc_get_int(const jr_t *r, int p, const char *key, int32_t lo, int32_t hi, int32_t *out, bool *bad);
