@@ -6,6 +6,7 @@
  * to the RPC task by index; responses are built in one static buffer.
  */
 #include "jcl_rpc.h"
+#include "jcl_status.h"
 
 #include <stdio.h>
 #include <sys/time.h>
@@ -33,7 +34,7 @@ static const char *TAG = "cfgsvc";
 #define MAX_TABLES  8
 #define NUM_SLOTS   (MAX_CONN + 1)  /* one assembling per connection + one in flight */
 #define MAX_TOKENS  96
-#define RPC_STACK   6144            /* bytes (ESP-IDF FreeRTOS) */
+#define RPC_STACK   4096            /* bytes; ~2.1 KB measured peak (wifi.scan, config.set) */
 
 #define ERR_PARSE    JCL_RPC_ERR_PARSE
 #define ERR_METHOD   JCL_RPC_ERR_METHOD
@@ -88,7 +89,6 @@ static StaticTask_t         s_task;
 
 /* MQTT transport (RPC task only) */
 #define CONN_MQTT           JCL_RPC_CONN_MQTT
-static char                 s_mqtt_msg[MAX_REQ + 1];
 static uint64_t             s_last_ts;      /* replay protection */
 
 static esp_timer_handle_t   s_restart_timer;
@@ -105,6 +105,18 @@ static conn_state_t *find_conn(uint16_t conn)
         }
     }
     return NULL;
+}
+
+/* BLE_LINK / AUTHED from the connection table; caller holds s_lock. */
+static void update_link_status(void)
+{
+    bool link = false, authed = false;
+    for (int i = 0; i < MAX_CONN; i++) {
+        link   |= s_conns[i].used;
+        authed |= s_conns[i].used && s_conns[i].authed;
+    }
+    jcl_status_put(JCL_ST_BLE_LINK, link);
+    jcl_status_put(JCL_ST_AUTHED, authed);
 }
 
 static void release_slot(int slot)
@@ -130,6 +142,7 @@ void jcl_rpc_on_connect(uint16_t conn)
             break;
         }
     }
+    update_link_status();
     xSemaphoreGive(s_lock);
 }
 
@@ -143,6 +156,7 @@ void jcl_rpc_on_disconnect(uint16_t conn)
         }
         c->used = false;
     }
+    update_link_status();
     xSemaphoreGive(s_lock);
 }
 
@@ -402,6 +416,7 @@ static bool m_info(rpc_ctx_t *ctx, const jr_t *r, int p, jw_t *w)
     jw_key(w,   "nonce");
     jw_hex(w,   ctx->nonce, NONCE_LEN);
     jw_kbool(w, "authed",    ctx->authed);
+    jw_kint(w,  "st",        jcl_status());
     return true;
 }
 
@@ -412,6 +427,7 @@ static void set_authed(uint16_t conn)
     if (c) {
         c->authed = true;
     }
+    update_link_status();
     xSemaphoreGive(s_lock);
 }
 
@@ -525,22 +541,23 @@ static bool time_valid(uint64_t *now_ms)
 
 /*
  * MQTT envelope: {"msg":"<request JSON>","mac":"<hex HMAC-SHA256(key, msg)>"}.
- * On success the request is in s_mqtt_msg. Unauthenticated messages are
- * dropped silently.
+ * The request is unescaped in place, at the start of the envelope's own
+ * buffer (unescaping only shrinks, so writes never overtake reads; "mac" is
+ * read first). Unauthenticated messages are dropped silently.
  */
-static bool open_envelope(const char *env, size_t len, size_t *out_len)
+static bool open_envelope(char *env, size_t len, size_t *out_len)
 {
     jr_t r;
     char mac_hex[65];
     uint8_t got[32], want[32];
     if (!s_cfg->adopted() || !jr_parse(&r, env, len, s_toks, MAX_TOKENS) || !jr_is_obj(&r, 0) ||
-        !jr_str(&r, jr_find(&r, 0, "msg"), s_mqtt_msg, sizeof(s_mqtt_msg)) ||
-        !jr_str(&r, jr_find(&r, 0, "mac"), mac_hex, sizeof(mac_hex)) || !jcl_rpc_from_hex(mac_hex, got, 32)) {
+        !jr_str(&r, jr_find(&r, 0, "mac"), mac_hex, sizeof(mac_hex)) || !jcl_rpc_from_hex(mac_hex, got, 32) ||
+        !jr_str(&r, jr_find(&r, 0, "msg"), env, len + 1)) {
         ESP_LOGW(TAG, "mqtt rpc: malformed envelope");
         return false;
     }
-    *out_len = strlen(s_mqtt_msg);
-    hmac_sha256(s_cfg->key(), JCL_RPC_KEY_LEN, (const uint8_t *)s_mqtt_msg, *out_len, want);
+    *out_len = strlen(env);
+    hmac_sha256(s_cfg->key(), JCL_RPC_KEY_LEN, (const uint8_t *)env, *out_len, want);
     if (!ct_equal(got, want, 32)) {
         ESP_LOGW(TAG, "mqtt rpc: bad signature");
         return false;
@@ -548,7 +565,7 @@ static bool open_envelope(const char *env, size_t len, size_t *out_len)
     return true;
 }
 
-static void handle(uint16_t conn, const char *msg, size_t len)
+static void handle(uint16_t conn, char *msg, size_t len)
 {
     rpc_ctx_t ctx = { 0 };
 
@@ -556,7 +573,6 @@ static void handle(uint16_t conn, const char *msg, size_t len)
         if (!open_envelope(msg, len, &len)) {
             return;
         }
-        msg = s_mqtt_msg;
         ctx.conn = CONN_MQTT;
         ctx.authed = true; /* signed with the system key */
     } else {
