@@ -16,17 +16,15 @@ static const uint32_t K[64] = {
 
 #define ROR(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
 
-static void block(jcl_sha256_ctx *c, const uint8_t *p)
-{
+static void block(jcl_sha256_ctx *c, const uint8_t *p) {
     uint32_t w[64];
     for (int i = 0; i < 16; i++) {
-        w[i] = (uint32_t)p[4 * i] << 24 | (uint32_t)p[4 * i + 1] << 16 |
-               (uint32_t)p[4 * i + 2] << 8 | p[4 * i + 3];
+        w[i] = (uint32_t)p[4 * i] << 24 | (uint32_t)p[4 * i + 1] << 16 | (uint32_t)p[4 * i + 2] << 8 | p[4 * i + 3];
     }
     for (int i = 16; i < 64; i++) {
         uint32_t s0 = ROR(w[i - 15], 7) ^ ROR(w[i - 15], 18) ^ (w[i - 15] >> 3);
         uint32_t s1 = ROR(w[i - 2], 17) ^ ROR(w[i - 2], 19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        w[i]        = w[i - 16] + s0 + w[i - 7] + s1;
     }
     uint32_t a = c->state[0], b = c->state[1], cc = c->state[2], d = c->state[3];
     uint32_t e = c->state[4], f = c->state[5], g = c->state[6], h = c->state[7];
@@ -37,24 +35,34 @@ static void block(jcl_sha256_ctx *c, const uint8_t *p)
         uint32_t S0 = ROR(a, 2) ^ ROR(a, 13) ^ ROR(a, 22);
         uint32_t mj = (a & b) ^ (a & cc) ^ (b & cc);
         uint32_t t2 = S0 + mj;
-        h = g; g = f; f = e; e = d + t1;
-        d = cc; cc = b; b = a; a = t1 + t2;
+        h           = g;
+        g           = f;
+        f           = e;
+        e           = d + t1;
+        d           = cc;
+        cc          = b;
+        b           = a;
+        a           = t1 + t2;
     }
-    c->state[0] += a; c->state[1] += b; c->state[2] += cc; c->state[3] += d;
-    c->state[4] += e; c->state[5] += f; c->state[6] += g; c->state[7] += h;
+    c->state[0] += a;
+    c->state[1] += b;
+    c->state[2] += cc;
+    c->state[3] += d;
+    c->state[4] += e;
+    c->state[5] += f;
+    c->state[6] += g;
+    c->state[7] += h;
 }
 
-void jcl_sha256_init(jcl_sha256_ctx *c)
-{
-    static const uint32_t H[8] = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                                   0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 };
+void jcl_sha256_init(jcl_sha256_ctx *c) {
+    static const uint32_t H[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                                  0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
     memcpy(c->state, H, sizeof(H));
     c->bits = 0;
-    c->len = 0;
+    c->len  = 0;
 }
 
-void jcl_sha256_update(jcl_sha256_ctx *c, const void *data, size_t n)
-{
+void jcl_sha256_update(jcl_sha256_ctx *c, const void *data, size_t n) {
     const uint8_t *p = data;
     c->bits += (uint64_t)n * 8;
     while (n) {
@@ -70,10 +78,9 @@ void jcl_sha256_update(jcl_sha256_ctx *c, const void *data, size_t n)
     }
 }
 
-void jcl_sha256_final(jcl_sha256_ctx *c, uint8_t out[32])
-{
+void jcl_sha256_final(jcl_sha256_ctx *c, uint8_t out[32]) {
     uint64_t bits = c->bits;
-    uint8_t pad = 0x80;
+    uint8_t  pad  = 0x80;
     jcl_sha256_update(c, &pad, 1);
     pad = 0;
     while (c->len != 56) {
@@ -85,18 +92,17 @@ void jcl_sha256_final(jcl_sha256_ctx *c, uint8_t out[32])
     }
     jcl_sha256_update(c, len, 8);
     for (int i = 0; i < 8; i++) {
-        out[4 * i] = (uint8_t)(c->state[i] >> 24);
+        out[4 * i]     = (uint8_t)(c->state[i] >> 24);
         out[4 * i + 1] = (uint8_t)(c->state[i] >> 16);
         out[4 * i + 2] = (uint8_t)(c->state[i] >> 8);
         out[4 * i + 3] = (uint8_t)c->state[i];
     }
 }
 
-void jcl_hmac_sha256(const uint8_t *key, size_t klen, const uint8_t *msg, size_t mlen, uint8_t out[32])
-{
-    uint8_t k[64] = { 0 };
-    uint8_t pad[64];
-    uint8_t inner[32];
+void jcl_hmac_sha256(const uint8_t *key, size_t klen, const uint8_t *msg, size_t mlen, uint8_t out[32]) {
+    uint8_t        k[64] = {0};
+    uint8_t        pad[64];
+    uint8_t        inner[32];
     jcl_sha256_ctx c;
 
     if (klen > 64) {

@@ -27,80 +27,88 @@
 
 static const char *TAG = "cfgsvc";
 
-#define MAX_CONN    CONFIG_BT_NIMBLE_MAX_CONNECTIONS
-#define NONCE_LEN   JCL_RPC_NONCE_LEN
-#define MAX_REQ     JCL_RPC_MAX_REQ
-#define MAX_RESP    JCL_RPC_MAX_RESP
-#define MAX_TABLES  8
-#define NUM_SLOTS   (MAX_CONN + 1)  /* one assembling per connection + one in flight */
-#define MAX_TOKENS  96
-#define RPC_STACK   4096            /* bytes; ~2.1 KB measured peak (wifi.scan, config.set) */
+#define MAX_CONN        CONFIG_BT_NIMBLE_MAX_CONNECTIONS
+#define NONCE_LEN       JCL_RPC_NONCE_LEN
+#define MAX_REQ         JCL_RPC_MAX_REQ
+#define MAX_RESP        JCL_RPC_MAX_RESP
+#define MAX_TABLES      8
+#define NUM_SLOTS       (MAX_CONN + 1) /* one assembling per connection + one in flight */
+#define MAX_TOKENS      96
+#define RPC_STACK       4096           /* bytes; ~2.1 KB measured peak (wifi.scan, config.set) */
 
-#define ERR_PARSE    JCL_RPC_ERR_PARSE
-#define ERR_METHOD   JCL_RPC_ERR_METHOD
-#define ERR_AUTH     JCL_RPC_ERR_AUTH
-#define ERR_PARAM    JCL_RPC_ERR_PARAM
-#define ERR_STATE    JCL_RPC_ERR_STATE
-#define ERR_INTERNAL JCL_RPC_ERR_INTERNAL
+#define ERR_PARSE       JCL_RPC_ERR_PARSE
+#define ERR_METHOD      JCL_RPC_ERR_METHOD
+#define ERR_AUTH        JCL_RPC_ERR_AUTH
+#define ERR_PARAM       JCL_RPC_ERR_PARAM
+#define ERR_STATE       JCL_RPC_ERR_STATE
+#define ERR_INTERNAL    JCL_RPC_ERR_INTERNAL
+
+/* conn_state_t.flags */
+#define CONN_F_USED     (1u << 0)
+#define CONN_F_AUTHED   (1u << 1) /* answered our nonce challenge     */
+#define CONN_F_OVERFLOW (1u << 2) /* current request is being dropped */
 
 typedef struct {
-    bool        used;
-    uint16_t    conn;
-    bool        authed;
-    uint8_t     nonce[NONCE_LEN];
-    int         slot;       /* request slot being assembled, -1 if none */
-    size_t      len;
-    bool        overflow;
+    uint16_t conn;
+    uint8_t  flags; /* CONN_F_* */
+    int8_t   slot;  /* request slot being assembled, -1 if none */
+    uint16_t len;
+    uint8_t  nonce[NONCE_LEN];
 } conn_state_t;
 
+static inline bool conn_has(const conn_state_t *c, uint8_t f) { return c->flags & f; }
+static inline void conn_put(conn_state_t *c, uint8_t f, bool on) {
+    if (on) c->flags |= f;
+    else c->flags &= (uint8_t)~f;
+}
+
 typedef struct {
-    uint16_t    conn;
-    uint8_t     slot;
-    uint16_t    len;
+    uint16_t conn;
+    uint8_t  slot;
+    uint16_t len;
 } rpc_job_t;
 
-static const jcl_rpc_cfg_t *s_cfg;
-static ble_uuid128_t        UUID_SVC, UUID_RX, UUID_TX; /* from s_cfg */
+static const jcl_rpc_cfg_t    *s_cfg;
+static ble_uuid128_t           UUID_SVC, UUID_RX, UUID_TX; /* from s_cfg */
 static const jcl_rpc_method_t *s_tables[MAX_TABLES];
-static int                  s_table_len[MAX_TABLES];
-static int                  s_n_tables;
+static int                     s_table_len[MAX_TABLES];
+static int                     s_n_tables;
 
-static uint16_t             s_tx_handle;
-static conn_state_t         s_conns[MAX_CONN];
+static uint16_t                s_tx_handle;
+static conn_state_t            s_conns[MAX_CONN];
 
-static SemaphoreHandle_t    s_lock;
-static StaticSemaphore_t    s_lock_buf;
+static SemaphoreHandle_t       s_lock;
+static StaticSemaphore_t       s_lock_buf;
 
-static char                 s_slots[NUM_SLOTS][MAX_REQ + 1];
-static QueueHandle_t        s_free;                     /* uint8_t slot indices */
-static StaticQueue_t        s_free_q;
-static uint8_t              s_free_storage[NUM_SLOTS];
+static char                    s_slots[NUM_SLOTS][MAX_REQ + 1];
+static QueueHandle_t           s_free; /* uint8_t slot indices */
+static StaticQueue_t           s_free_q;
+static uint8_t                 s_free_storage[NUM_SLOTS];
 
-static QueueHandle_t        s_jobs;
-static StaticQueue_t        s_jobs_q;
-static uint8_t              s_jobs_storage[NUM_SLOTS * sizeof(rpc_job_t)];
+static QueueHandle_t           s_jobs;
+static StaticQueue_t           s_jobs_q;
+static uint8_t                 s_jobs_storage[NUM_SLOTS * sizeof(rpc_job_t)];
 
 /* Owned by the RPC task. */
-static char                 s_resp[MAX_RESP];
-static jsmntok_t            s_toks[MAX_TOKENS];
-static uint8_t              s_frame[BLE_ATT_MTU_MAX];
-static StackType_t          s_stack[RPC_STACK];
-static StaticTask_t         s_task;
+static char                    s_resp[MAX_RESP];
+static jsmntok_t               s_toks[MAX_TOKENS];
+static uint8_t                 s_frame[BLE_ATT_MTU_MAX];
+static StackType_t             s_stack[RPC_STACK];
+static StaticTask_t            s_task;
 
 /* MQTT transport (RPC task only) */
-#define CONN_MQTT           JCL_RPC_CONN_MQTT
-static uint64_t             s_last_ts;      /* replay protection */
+#define CONN_MQTT JCL_RPC_CONN_MQTT
+static uint64_t           s_last_ts; /* replay protection */
 
-static esp_timer_handle_t   s_restart_timer;
-static volatile bool        s_restart_factory;
+static esp_timer_handle_t s_restart_timer;
+static volatile bool      s_restart_factory;
 
 /* ------------------------------------------------------------------ */
 /* Connection state                                                    */
 
-static conn_state_t *find_conn(uint16_t conn)
-{
+static conn_state_t      *find_conn(uint16_t conn) {
     for (int i = 0; i < MAX_CONN; i++) {
-        if (s_conns[i].used && s_conns[i].conn == conn) {
+        if (conn_has(&s_conns[i], CONN_F_USED) && s_conns[i].conn == conn) {
             return &s_conns[i];
         }
     }
@@ -108,35 +116,30 @@ static conn_state_t *find_conn(uint16_t conn)
 }
 
 /* BLE_LINK / AUTHED from the connection table; caller holds s_lock. */
-static void update_link_status(void)
-{
+static void update_link_status(void) {
     bool link = false, authed = false;
     for (int i = 0; i < MAX_CONN; i++) {
-        link   |= s_conns[i].used;
-        authed |= s_conns[i].used && s_conns[i].authed;
+        link |= conn_has(&s_conns[i], CONN_F_USED);
+        authed |= (s_conns[i].flags & (CONN_F_USED | CONN_F_AUTHED)) == (CONN_F_USED | CONN_F_AUTHED);
     }
     jcl_status_put(JCL_ST_BLE_LINK, link);
     jcl_status_put(JCL_ST_AUTHED, authed);
 }
 
-static void release_slot(int slot)
-{
+static void release_slot(int slot) {
     uint8_t s = (uint8_t)slot;
     xQueueSend(s_free, &s, 0);
 }
 
-void jcl_rpc_on_connect(uint16_t conn)
-{
+void jcl_rpc_on_connect(uint16_t conn) {
     xSemaphoreTake(s_lock, portMAX_DELAY);
     for (int i = 0; i < MAX_CONN; i++) {
-        if (!s_conns[i].used) {
+        if (!conn_has(&s_conns[i], CONN_F_USED)) {
             conn_state_t *c = &s_conns[i];
-            c->used =     true;
-            c->conn =     conn;
-            c->authed =   false;
-            c->slot =     -1;
-            c->len =      0;
-            c->overflow = false;
+            c->conn         = conn;
+            c->flags        = CONN_F_USED;
+            c->slot         = -1;
+            c->len          = 0;
 
             esp_fill_random(c->nonce, NONCE_LEN);
             break;
@@ -146,15 +149,14 @@ void jcl_rpc_on_connect(uint16_t conn)
     xSemaphoreGive(s_lock);
 }
 
-void jcl_rpc_on_disconnect(uint16_t conn)
-{
+void jcl_rpc_on_disconnect(uint16_t conn) {
     xSemaphoreTake(s_lock, portMAX_DELAY);
     conn_state_t *c = find_conn(conn);
     if (c) {
         if (c->slot >= 0) {
             release_slot(c->slot);
         }
-        c->used = false;
+        c->flags = 0;
     }
     update_link_status();
     xSemaphoreGive(s_lock);
@@ -163,8 +165,7 @@ void jcl_rpc_on_disconnect(uint16_t conn)
 /* ------------------------------------------------------------------ */
 /* GATT                                                                */
 
-static int on_rx(uint16_t conn, const uint8_t *data, uint16_t len)
-{
+static int on_rx(uint16_t conn, const uint8_t *data, uint16_t len) {
     if (len < 1) {
         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
     }
@@ -181,24 +182,24 @@ static int on_rx(uint16_t conn, const uint8_t *data, uint16_t len)
     if ((hdr & JCL_RPC_FRAME_SEQ_MASK) == 0) {
         /* First frame of a message: (re)start assembly. */
         c->len = 0;
-        c->overflow = false;
+        conn_put(c, CONN_F_OVERFLOW, false);
         if (c->slot < 0) {
             uint8_t s;
             if (xQueueReceive(s_free, &s, 0) == pdTRUE) {
-                c->slot = s;
+                c->slot = (int8_t)s;
             }
         }
     }
     if (c->slot < 0 || c->len + len > MAX_REQ) {
-        c->overflow = true;
+        conn_put(c, CONN_F_OVERFLOW, true);
     } else {
         memcpy(s_slots[c->slot] + c->len, data, len);
         c->len += len;
     }
     if (hdr & JCL_RPC_FRAME_FINAL) {
-        if (!c->overflow) {
+        if (!conn_has(c, CONN_F_OVERFLOW)) {
             s_slots[c->slot][c->len] = '\0';
-            rpc_job_t job = { .conn = conn, .slot = (uint8_t)c->slot, .len = (uint16_t)c->len };
+            rpc_job_t job            = {.conn = conn, .slot = (uint8_t)c->slot, .len = (uint16_t)c->len};
             /* Can't fail: the queue holds as many jobs as there are slots. */
             xQueueSend(s_jobs, &job, 0);
             c->slot = -1;
@@ -206,18 +207,17 @@ static int on_rx(uint16_t conn, const uint8_t *data, uint16_t len)
             ESP_LOGW(TAG, "request dropped (too large or busy)");
         }
         c->len = 0;
-        c->overflow = false;
+        conn_put(c, CONN_F_OVERFLOW, false);
     }
     xSemaphoreGive(s_lock);
     return 0;
 }
 
-static int gatt_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt, void *arg)
-{
+static int gatt_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt, void *arg) {
     if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) {
         return BLE_ATT_ERR_UNLIKELY;
     }
-    uint8_t frame[BLE_ATT_MTU_MAX];
+    uint8_t  frame[BLE_ATT_MTU_MAX];
     uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
     if (len > sizeof(frame)) {
         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
@@ -230,31 +230,30 @@ static int gatt_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt
 
 static struct ble_gatt_svc_def s_svcs[] = {
     {
-        .type = BLE_GATT_SVC_TYPE_PRIMARY,
-        .uuid = &UUID_SVC.u,
-        .characteristics = (struct ble_gatt_chr_def[]) {
-            {
-                .uuid = &UUID_RX.u,
-                .access_cb = gatt_access,
-                .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
-            },
-            {
-                .uuid = &UUID_TX.u,
-                .access_cb = gatt_access,
-                .flags = BLE_GATT_CHR_F_NOTIFY,
-                .val_handle = &s_tx_handle,
-            },
-            { 0 },
-        },
-    },
-    { 0 },
+     .type = BLE_GATT_SVC_TYPE_PRIMARY,
+     .uuid = &UUID_SVC.u,
+     .characteristics =
+            (struct ble_gatt_chr_def[]){
+                {
+                    .uuid      = &UUID_RX.u,
+                    .access_cb = gatt_access,
+                    .flags     = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
+                },
+                {
+                    .uuid       = &UUID_TX.u,
+                    .access_cb  = gatt_access,
+                    .flags      = BLE_GATT_CHR_F_NOTIFY,
+                    .val_handle = &s_tx_handle,
+                },
+                {0},
+            }, },
+    {0},
 };
 
 static void restart_cb(void *arg);
 
-void jcl_rpc_init(const jcl_rpc_cfg_t *cfg)
-{
-    s_cfg = cfg;
+void        jcl_rpc_init(const jcl_rpc_cfg_t *cfg) {
+    s_cfg           = cfg;
     UUID_SVC.u.type = UUID_RX.u.type = UUID_TX.u.type = BLE_UUID_TYPE_128;
     memcpy(UUID_SVC.value, cfg->svc_uuid, 16);
     memcpy(UUID_RX.value, cfg->rx_uuid, 16);
@@ -265,40 +264,37 @@ void jcl_rpc_init(const jcl_rpc_cfg_t *cfg)
     for (int i = 0; i < NUM_SLOTS; i++) {
         release_slot(i);
     }
-    esp_timer_create_args_t ta = { .callback = restart_cb, .name = "restart" };
+    esp_timer_create_args_t ta = {.callback = restart_cb, .name = "restart"};
     ESP_ERROR_CHECK(esp_timer_create(&ta, &s_restart_timer));
 }
 
-void jcl_rpc_gatt_register(void)
-{
+void jcl_rpc_gatt_register(void) {
     ESP_ERROR_CHECK(ble_gatts_count_cfg(s_svcs));
     ESP_ERROR_CHECK(ble_gatts_add_svcs(s_svcs));
 }
 
-void jcl_rpc_register(const jcl_rpc_method_t *methods, int n)
-{
+void jcl_rpc_register(const jcl_rpc_method_t *methods, int n) {
     if (s_n_tables < MAX_TABLES) {
-        s_tables[s_n_tables] = methods;
+        s_tables[s_n_tables]    = methods;
         s_table_len[s_n_tables] = n;
         s_n_tables++;
     }
 }
 
 /* Send one message as notification frames sized to the connection MTU. */
-static void send_message(uint16_t conn, const char *msg, size_t total)
-{
+static void send_message(uint16_t conn, const char *msg, size_t total) {
     uint16_t mtu = ble_att_mtu(conn);
     if (mtu < 23) {
-        return; /* gone */
+        return;                                  /* gone */
     }
-    size_t chunk = JCL_RPC_FRAME_SIZE(mtu) - 1; /* minus our frame header */
-    size_t off = 0;
-    uint8_t seq = 0;
+    size_t  chunk = JCL_RPC_FRAME_SIZE(mtu) - 1; /* minus our frame header */
+    size_t  off   = 0;
+    uint8_t seq   = 0;
 
     do {
-        size_t n = total - off < chunk ? total - off : chunk;
-        bool final = off + n >= total;
-        s_frame[0] = (seq & JCL_RPC_FRAME_SEQ_MASK) | (final ? JCL_RPC_FRAME_FINAL : 0);
+        size_t n     = total - off < chunk ? total - off : chunk;
+        bool   final = off + n >= total;
+        s_frame[0]   = (seq & JCL_RPC_FRAME_SEQ_MASK) | (final ? JCL_RPC_FRAME_FINAL : 0);
         memcpy(s_frame + 1, msg + off, n);
 
         int rc;
@@ -306,7 +302,7 @@ static void send_message(uint16_t conn, const char *msg, size_t total)
         do {
             /* mbufs come from NimBLE's preallocated pool, not the heap. */
             struct os_mbuf *om = ble_hs_mbuf_from_flat(s_frame, n + 1);
-            rc = om ? ble_gatts_notify_custom(conn, s_tx_handle, om) : BLE_HS_ENOMEM;
+            rc                 = om ? ble_gatts_notify_custom(conn, s_tx_handle, om) : BLE_HS_ENOMEM;
             if (rc == BLE_HS_ENOMEM) {
                 vTaskDelay(pdMS_TO_TICKS(10)); /* pool empty, let the stack drain */
             }
@@ -323,16 +319,14 @@ static void send_message(uint16_t conn, const char *msg, size_t total)
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
 
-static int hexval(char c)
-{
+static int hexval(char c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
     return -1;
 }
 
-bool jcl_rpc_from_hex(const char *s, uint8_t *out, size_t n)
-{
+bool jcl_rpc_from_hex(const char *s, uint8_t *out, size_t n) {
     if (strlen(s) != 2 * n) {
         return false;
     }
@@ -347,8 +341,7 @@ bool jcl_rpc_from_hex(const char *s, uint8_t *out, size_t n)
 }
 
 /* Constant-time compare. */
-static bool ct_equal(const uint8_t *a, const uint8_t *b, size_t n)
-{
+static bool ct_equal(const uint8_t *a, const uint8_t *b, size_t n) {
     uint8_t d = 0;
     for (size_t i = 0; i < n; i++) {
         d |= a[i] ^ b[i];
@@ -357,12 +350,10 @@ static bool ct_equal(const uint8_t *a, const uint8_t *b, size_t n)
 }
 
 /* HMAC-SHA256 with stack contexts (mbedtls_md_setup would allocate). key <= 64 B. */
-static void hmac_sha256(const uint8_t *key, size_t klen, const uint8_t *msg, size_t mlen,
-                        uint8_t out[32])
-{
-    uint8_t k[64] = { 0 };
-    uint8_t pad[64];
-    uint8_t inner[32];
+static void hmac_sha256(const uint8_t *key, size_t klen, const uint8_t *msg, size_t mlen, uint8_t out[32]) {
+    uint8_t                k[64] = {0};
+    uint8_t                pad[64];
+    uint8_t                inner[32];
     mbedtls_sha256_context ctx;
 
     memcpy(k, key, klen);
@@ -385,9 +376,7 @@ static void hmac_sha256(const uint8_t *key, size_t klen, const uint8_t *msg, siz
     memset(pad, 0, sizeof(pad));
 }
 
-bool jcl_rpc_get_int(const jr_t *r, int p, const char *key, int32_t lo, int32_t hi,
-                     int32_t *out, bool *bad)
-{
+bool jcl_rpc_get_int(const jr_t *r, int p, const char *key, int32_t lo, int32_t hi, int32_t *out, bool *bad) {
     int i = jr_find(r, p, key);
     if (i < 0) {
         return false;
@@ -408,39 +397,35 @@ typedef jcl_rpc_ctx_t rpc_ctx_t;
 
 #define FAIL(code, msg) JCL_RPC_FAIL(ctx, code, msg)
 
-static bool m_info(rpc_ctx_t *ctx, const jr_t *r, int p, jw_t *w)
-{
+static bool m_info(rpc_ctx_t *ctx, const jr_t *r, int p, jw_t *w) {
     if (s_cfg->info) s_cfg->info(w);
-    jw_kbool(w, "adopted",   s_cfg->adopted());
-    jw_kstr(w,  "system_id", s_cfg->system_id());
-    jw_key(w,   "nonce");
-    jw_hex(w,   ctx->nonce, NONCE_LEN);
-    jw_kbool(w, "authed",    ctx->authed);
-    jw_kint(w,  "st",        jcl_status());
+    jw_kbool(w, "adopted", s_cfg->adopted());
+    jw_kstr(w, "system_id", s_cfg->system_id());
+    jw_key(w, "nonce");
+    jw_hex(w, ctx->nonce, NONCE_LEN);
+    jw_kbool(w, "authed", ctx->authed);
+    jw_kint(w, "st", jcl_status());
     return true;
 }
 
-static void set_authed(uint16_t conn)
-{
+static void set_authed(uint16_t conn) {
     xSemaphoreTake(s_lock, portMAX_DELAY);
     conn_state_t *c = find_conn(conn);
     if (c) {
-        c->authed = true;
+        conn_put(c, CONN_F_AUTHED, true);
     }
     update_link_status();
     xSemaphoreGive(s_lock);
 }
 
-static bool m_adopt(rpc_ctx_t *ctx, const jr_t *r, int p, jw_t *w)
-{
+static bool m_adopt(rpc_ctx_t *ctx, const jr_t *r, int p, jw_t *w) {
     if (s_cfg->adopted()) {
         FAIL(ERR_STATE, "already adopted");
     }
-    char system_id[17];
+    char    system_id[17];
     uint8_t key[JCL_RPC_KEY_LEN];
-    char key_hex[2 * JCL_RPC_KEY_LEN + 1];
-    if (!jr_str(r, jr_find(r, p, "system_id"), system_id, sizeof(system_id)) ||
-        !system_id[0] ||
+    char    key_hex[2 * JCL_RPC_KEY_LEN + 1];
+    if (!jr_str(r, jr_find(r, p, "system_id"), system_id, sizeof(system_id)) || !system_id[0] ||
         !jr_str(r, jr_find(r, p, "key"), key_hex, sizeof(key_hex))) {
         FAIL(ERR_PARAM, "system_id and key required");
     }
@@ -464,15 +449,13 @@ static bool m_adopt(rpc_ctx_t *ctx, const jr_t *r, int p, jw_t *w)
     return true;
 }
 
-static bool m_auth(rpc_ctx_t *ctx, const jr_t *r, int p, jw_t *w)
-{
+static bool m_auth(rpc_ctx_t *ctx, const jr_t *r, int p, jw_t *w) {
     if (!s_cfg->adopted()) {
         FAIL(ERR_STATE, "not adopted");
     }
-    char mac_hex[65];
+    char    mac_hex[65];
     uint8_t got[32];
-    if (!jr_str(r, jr_find(r, p, "mac"), mac_hex, sizeof(mac_hex)) ||
-        !jcl_rpc_from_hex(mac_hex, got, sizeof(got))) {
+    if (!jr_str(r, jr_find(r, p, "mac"), mac_hex, sizeof(mac_hex)) || !jcl_rpc_from_hex(mac_hex, got, sizeof(got))) {
         FAIL(ERR_PARAM, "mac: 64 hex chars");
     }
     uint8_t want[32];
@@ -484,10 +467,9 @@ static bool m_auth(rpc_ctx_t *ctx, const jr_t *r, int p, jw_t *w)
     return true;
 }
 
-static bool m_identify(rpc_ctx_t *ctx, const jr_t *r, int p, jw_t *w)
-{
+static bool m_identify(rpc_ctx_t *ctx, const jr_t *r, int p, jw_t *w) {
     int32_t secs = 5;
-    bool bad = false;
+    bool    bad  = false;
     jcl_rpc_get_int(r, p, "seconds", 0, 120, &secs, &bad);
     if (bad) {
         FAIL(ERR_PARAM, "seconds: 0..120");
@@ -496,43 +478,39 @@ static bool m_identify(rpc_ctx_t *ctx, const jr_t *r, int p, jw_t *w)
     return true;
 }
 
-static bool m_reboot(rpc_ctx_t *ctx, const jr_t *r, int p, jw_t *w)
-{
+static bool m_reboot(rpc_ctx_t *ctx, const jr_t *r, int p, jw_t *w) {
     ctx->reboot = true;
     return true;
 }
 
-static bool m_factory_reset(rpc_ctx_t *ctx, const jr_t *r, int p, jw_t *w)
-{
+static bool m_factory_reset(rpc_ctx_t *ctx, const jr_t *r, int p, jw_t *w) {
     ctx->factory = true;
-    ctx->reboot = true;
+    ctx->reboot  = true;
     return true;
 }
 
 typedef jcl_rpc_method_t method_t;
 
-static const method_t s_methods[] = {
-    { "info",          false, m_info },
-    { "adopt",         false, m_adopt },
-    { "auth",          false, m_auth },
-    { "identify",      false, m_identify },
-    { "reboot",        true,  m_reboot },
-    { "factory_reset", true,  m_factory_reset },
+static const method_t    s_methods[] = {
+    {"info",          false, m_info         },
+    {"adopt",         false, m_adopt        },
+    {"auth",          false, m_auth         },
+    {"identify",      false, m_identify     },
+    {"reboot",        true,  m_reboot       },
+    {"factory_reset", true,  m_factory_reset},
 };
 
 /* ------------------------------------------------------------------ */
 /* Worker                                                              */
 
-static void restart_cb(void *arg)
-{
+static void restart_cb(void *arg) {
     if (s_restart_factory && s_cfg->factory_reset) {
         s_cfg->factory_reset();
     }
     esp_restart();
 }
 
-static bool time_valid(uint64_t *now_ms)
-{
+static bool time_valid(uint64_t *now_ms) {
     struct timeval tv;
     gettimeofday(&tv, NULL);
     *now_ms = (uint64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
@@ -545,10 +523,9 @@ static bool time_valid(uint64_t *now_ms)
  * buffer (unescaping only shrinks, so writes never overtake reads; "mac" is
  * read first). Unauthenticated messages are dropped silently.
  */
-static bool open_envelope(char *env, size_t len, size_t *out_len)
-{
-    jr_t r;
-    char mac_hex[65];
+static bool open_envelope(char *env, size_t len, size_t *out_len) {
+    jr_t    r;
+    char    mac_hex[65];
     uint8_t got[32], want[32];
     if (!s_cfg->adopted() || !jr_parse(&r, env, len, s_toks, MAX_TOKENS) || !jr_is_obj(&r, 0) ||
         !jr_str(&r, jr_find(&r, 0, "mac"), mac_hex, sizeof(mac_hex)) || !jcl_rpc_from_hex(mac_hex, got, 32) ||
@@ -565,23 +542,22 @@ static bool open_envelope(char *env, size_t len, size_t *out_len)
     return true;
 }
 
-static void handle(uint16_t conn, char *msg, size_t len)
-{
-    rpc_ctx_t ctx = { 0 };
+static void handle(uint16_t conn, char *msg, size_t len) {
+    rpc_ctx_t ctx = {0};
 
     if (conn == CONN_MQTT) {
         if (!open_envelope(msg, len, &len)) {
             return;
         }
-        ctx.conn = CONN_MQTT;
+        ctx.conn   = CONN_MQTT;
         ctx.authed = true; /* signed with the system key */
     } else {
         xSemaphoreTake(s_lock, portMAX_DELAY);
-        conn_state_t *cs = find_conn(conn);
-        bool alive = cs != NULL;
+        conn_state_t *cs    = find_conn(conn);
+        bool          alive = cs != NULL;
         if (alive) {
-            ctx.conn =   cs->conn;
-            ctx.authed = cs->authed;
+            ctx.conn   = cs->conn;
+            ctx.authed = conn_has(cs, CONN_F_AUTHED);
             memcpy(ctx.nonce, cs->nonce, NONCE_LEN);
         }
         xSemaphoreGive(s_lock);
@@ -590,15 +566,15 @@ static void handle(uint16_t conn, char *msg, size_t len)
         }
     }
 
-    jr_t r;
-    int32_t id = -1;
-    int p = -1;
-    char m[24] = "";
-    const method_t *meth = NULL;
+    jr_t            r;
+    int32_t         id    = -1;
+    int             p     = -1;
+    char            m[24] = "";
+    const method_t *meth  = NULL;
 
     if (!jr_parse(&r, msg, len, s_toks, MAX_TOKENS) || !jr_is_obj(&r, 0) ||
         !jr_str(&r, jr_find(&r, 0, "m"), m, sizeof(m))) {
-        ctx.err = ERR_PARSE;
+        ctx.err    = ERR_PARSE;
         ctx.errmsg = "bad request";
     } else {
         jr_int(&r, jr_find(&r, 0, "id"), &id);
@@ -606,8 +582,8 @@ static void handle(uint16_t conn, char *msg, size_t len)
         if (conn == CONN_MQTT) {
             /* Replay protection: strictly increasing timestamps, and close to
              * our clock once SNTP has set it. */
-            uint64_t ts = 0, now;
-            bool clock = time_valid(&now);
+            uint64_t ts    = 0, now;
+            bool     clock = time_valid(&now);
             if (!jr_u64(&r, jr_find(&r, 0, "ts"), &ts) || ts <= s_last_ts ||
                 (clock && (ts + JCL_RPC_TS_WINDOW_MS < now || ts > now + JCL_RPC_TS_WINDOW_MS))) {
                 ESP_LOGW(TAG, "mqtt rpc: stale or replayed request");
@@ -624,10 +600,10 @@ static void handle(uint16_t conn, char *msg, size_t len)
             }
         }
         if (!meth) {
-            ctx.err = ERR_METHOD;
+            ctx.err    = ERR_METHOD;
             ctx.errmsg = "unknown method";
         } else if (meth->needs_auth && !ctx.authed) {
-            ctx.err = ERR_AUTH;
+            ctx.err    = ERR_AUTH;
             ctx.errmsg = s_cfg->adopted() ? "auth required" : "not adopted";
         }
     }
@@ -640,16 +616,16 @@ static void handle(uint16_t conn, char *msg, size_t len)
     }
     jw_t mark = w; /* rewind point if the method fails */
 
-    bool ok = false;
+    bool ok   = false;
     if (meth && !ctx.err) {
         ESP_LOGI(TAG, "rpc %s", meth->name);
         jw_key(&w, "r");
         jw_obj(&w);
         ok = meth->fn(&ctx, &r, p, &w);
         jw_obj_end(&w);
-        if (ok && w.err) {
-            ok = false;
-            ctx.err = ERR_INTERNAL;
+        if (ok && jw_failed(&w)) {
+            ok         = false;
+            ctx.err    = ERR_INTERNAL;
             ctx.errmsg = "response too large";
         }
     }
@@ -663,7 +639,7 @@ static void handle(uint16_t conn, char *msg, size_t len)
     }
     jw_obj_end(&w);
 
-    if (!w.err) {
+    if (!jw_failed(&w)) {
         if (conn == CONN_MQTT) {
             if (s_cfg->send_mqtt) s_cfg->send_mqtt(s_resp, w.len);
         } else {
@@ -677,8 +653,7 @@ static void handle(uint16_t conn, char *msg, size_t len)
     }
 }
 
-static void rpc_task(void *arg)
-{
+static void rpc_task(void *arg) {
     rpc_job_t job;
     for (;;) {
         if (xQueueReceive(s_jobs, &job, portMAX_DELAY) == pdTRUE) {
@@ -688,8 +663,7 @@ static void rpc_task(void *arg)
     }
 }
 
-bool jcl_rpc_submit_mqtt(const char *data, size_t len)
-{
+bool jcl_rpc_submit_mqtt(const char *data, size_t len) {
     if (len > MAX_REQ) {
         return false;
     }
@@ -699,13 +673,12 @@ bool jcl_rpc_submit_mqtt(const char *data, size_t len)
     }
     memcpy(s_slots[slot], data, len);
     s_slots[slot][len] = '\0';
-    rpc_job_t job = { .conn = CONN_MQTT, .slot = slot, .len = (uint16_t)len };
+    rpc_job_t job      = {.conn = CONN_MQTT, .slot = slot, .len = (uint16_t)len};
     xQueueSend(s_jobs, &job, 0);
     return true;
 }
 
-void jcl_rpc_start(void)
-{
+void jcl_rpc_start(void) {
     /* wifi.scan blocks for a few seconds; this task absorbs it. */
     xTaskCreateStatic(rpc_task, "rpc", RPC_STACK, NULL, 4, s_stack, &s_task);
 }

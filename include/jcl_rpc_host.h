@@ -19,7 +19,7 @@ extern "C" {
 uint64_t jcl_epoch_ms(void);
 
 /* Lowercase hex of n bytes into out (2n + 1 chars). */
-void jcl_hex(const uint8_t *in, size_t n, char *out);
+void     jcl_hex(const uint8_t *in, size_t n, char *out);
 
 /*
  * Signed request for <topic>/cmd:
@@ -27,8 +27,8 @@ void jcl_hex(const uint8_t *in, size_t n, char *out);
  * ts is strictly increasing per sender (*last_ts). Takes ownership of params.
  * Returns a cJSON_malloc'd string (cJSON_free it).
  */
-char *jcl_rpc_envelope(const uint8_t *key, size_t key_len, int id, const char *method, cJSON *params,
-                       uint64_t *last_ts);
+char    *jcl_rpc_envelope(const uint8_t *key, size_t key_len, int id, const char *method, cJSON *params,
+                          uint64_t *last_ts);
 
 #ifdef __cplusplus
 }

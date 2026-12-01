@@ -26,16 +26,21 @@ extern "C" {
 #define JCL_RPC_CONN_MQTT 0xffff
 
 typedef struct {
-    uint16_t    conn;       /* BLE connection handle, or JCL_RPC_CONN_MQTT */
+    uint16_t    conn; /* BLE connection handle, or JCL_RPC_CONN_MQTT */
     bool        authed;
     uint8_t     nonce[JCL_RPC_NONCE_LEN];
     int         err;
     const char *errmsg;
-    bool        reboot;     /* restart after the response is sent */
-    bool        factory;    /* ... after a factory reset */
+    bool        reboot;  /* restart after the response is sent */
+    bool        factory; /* ... after a factory reset */
 } jcl_rpc_ctx_t;
 
-#define JCL_RPC_FAIL(ctx, code, msg) do { (ctx)->err = (code); (ctx)->errmsg = (msg); return false; } while (0)
+#define JCL_RPC_FAIL(ctx, code, msg) \
+    do {                             \
+        (ctx)->err    = (code);      \
+        (ctx)->errmsg = (msg);       \
+        return false;                \
+    } while (0)
 
 /* Write result fields into w, or JCL_RPC_FAIL. p = params token (-1 if none). */
 typedef bool (*jcl_rpc_fn)(jcl_rpc_ctx_t *ctx, const jr_t *r, int p, jw_t *w);
@@ -57,9 +62,9 @@ typedef struct {
     /* Persist a new adoption. *reboot: restart after responding. False on failure. */
     bool (*adopt)(const char *system_id, const uint8_t key[JCL_RPC_KEY_LEN], bool *reboot);
 
-    void (*info)(jw_t *w);           /* app fields at the start of "info" */
+    void (*info)(jw_t *w);                           /* app fields at the start of "info" */
     void (*identify)(int seconds);
-    void (*factory_reset)(void);     /* erase stored state (the restart follows) */
+    void (*factory_reset)(void);                     /* erase stored state (the restart follows) */
     void (*send_mqtt)(const char *json, size_t len); /* responses to MQTT requests */
 } jcl_rpc_cfg_t;
 
