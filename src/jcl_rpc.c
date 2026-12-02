@@ -92,7 +92,6 @@ static uint8_t                 s_jobs_storage[NUM_SLOTS * sizeof(rpc_job_t)];
 /* Owned by the RPC task. */
 static char                    s_resp[MAX_RESP];
 static jsmntok_t               s_toks[MAX_TOKENS];
-static uint8_t                 s_frame[BLE_ATT_MTU_MAX];
 static StackType_t             s_stack[RPC_STACK];
 static StaticTask_t            s_task;
 
@@ -165,12 +164,12 @@ void jcl_rpc_on_disconnect(uint16_t conn) {
 /* ------------------------------------------------------------------ */
 /* GATT                                                                */
 
-static int on_rx(uint16_t conn, const uint8_t *data, uint16_t len) {
-    if (len < 1) {
+/* Frame straight from the mbuf into the connection's slot. */
+static int on_rx(uint16_t conn, const struct os_mbuf *om, uint16_t len) {
+    uint8_t hdr;
+    if (len < 1 || os_mbuf_copydata(om, 0, 1, &hdr) != 0) {
         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
     }
-    uint8_t hdr = data[0];
-    data++;
     len--;
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -193,7 +192,7 @@ static int on_rx(uint16_t conn, const uint8_t *data, uint16_t len) {
     if (c->slot < 0 || c->len + len > MAX_REQ) {
         conn_put(c, CONN_F_OVERFLOW, true);
     } else {
-        memcpy(s_slots[c->slot] + c->len, data, len);
+        os_mbuf_copydata(om, 1, len, s_slots[c->slot] + c->len);
         c->len += len;
     }
     if (hdr & JCL_RPC_FRAME_FINAL) {
@@ -217,23 +216,19 @@ static int gatt_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt
     if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) {
         return BLE_ATT_ERR_UNLIKELY;
     }
-    uint8_t  frame[BLE_ATT_MTU_MAX];
     uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
-    if (len > sizeof(frame)) {
+    if (len > BLE_ATT_MTU_MAX) {
         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
     }
-    if (ble_hs_mbuf_to_flat(ctxt->om, frame, sizeof(frame), &len) != 0) {
-        return BLE_ATT_ERR_UNLIKELY;
-    }
-    return on_rx(conn, frame, len);
+    return on_rx(conn, ctxt->om, len);
 }
 
-static struct ble_gatt_svc_def s_svcs[] = {
+static const struct ble_gatt_svc_def s_svcs[] = {
     {
      .type = BLE_GATT_SVC_TYPE_PRIMARY,
      .uuid = &UUID_SVC.u,
      .characteristics =
-            (struct ble_gatt_chr_def[]){
+            (const struct ble_gatt_chr_def[]){
                 {
                     .uuid      = &UUID_RX.u,
                     .access_cb = gatt_access,
@@ -292,17 +287,20 @@ static void send_message(uint16_t conn, const char *msg, size_t total) {
     uint8_t seq   = 0;
 
     do {
-        size_t n     = total - off < chunk ? total - off : chunk;
-        bool   final = off + n >= total;
-        s_frame[0]   = (seq & JCL_RPC_FRAME_SEQ_MASK) | (final ? JCL_RPC_FRAME_FINAL : 0);
-        memcpy(s_frame + 1, msg + off, n);
+        size_t  n     = total - off < chunk ? total - off : chunk;
+        bool    final = off + n >= total;
+        uint8_t hdr   = (seq & JCL_RPC_FRAME_SEQ_MASK) | (final ? JCL_RPC_FRAME_FINAL : 0);
 
-        int rc;
-        int tries = 0;
+        int     rc;
+        int     tries = 0;
         do {
             /* mbufs come from NimBLE's preallocated pool, not the heap. */
-            struct os_mbuf *om = ble_hs_mbuf_from_flat(s_frame, n + 1);
-            rc                 = om ? ble_gatts_notify_custom(conn, s_tx_handle, om) : BLE_HS_ENOMEM;
+            struct os_mbuf *om = ble_hs_mbuf_att_pkt();
+            if (om && (os_mbuf_append(om, &hdr, 1) || os_mbuf_append(om, msg + off, n))) {
+                os_mbuf_free_chain(om);
+                om = NULL;
+            }
+            rc = om ? ble_gatts_notify_custom(conn, s_tx_handle, om) : BLE_HS_ENOMEM;
             if (rc == BLE_HS_ENOMEM) {
                 vTaskDelay(pdMS_TO_TICKS(10)); /* pool empty, let the stack drain */
             }
@@ -597,12 +595,12 @@ static void handle(uint16_t conn, char *msg, size_t len) {
             }
             s_last_ts = ts;
         }
-        for (size_t i = 0; i < sizeof(s_methods) / sizeof(s_methods[0]) && !meth; i++) {
-            if (strcmp(s_methods[i].name, m) == 0) meth = &s_methods[i];
-        }
-        for (int t = 0; t < s_n_tables && !meth; t++) {
-            for (int i = 0; i < s_table_len[t] && !meth; i++) {
-                if (strcmp(s_tables[t][i].name, m) == 0) meth = &s_tables[t][i];
+        /* Built in methods (t -1) first, then the registered tables. */
+        for (int t = -1; t < s_n_tables && !meth; t++) {
+            const method_t *tab = t < 0 ? s_methods : s_tables[t];
+            int             n   = t < 0 ? (int)(sizeof(s_methods) / sizeof(s_methods[0])) : s_table_len[t];
+            for (int i = 0; i < n && !meth; i++) {
+                if (strcmp(tab[i].name, m) == 0) meth = &tab[i];
             }
         }
         if (!meth) {
