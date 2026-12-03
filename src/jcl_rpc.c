@@ -25,16 +25,25 @@
 #include "mbedtls/sha256.h"
 #include "jcl_no_heap.h"
 
+#if defined(__has_include)
+#if __has_include("jcl_config.h") /* the project's overrides */
+#include "jcl_config.h"
+#endif
+#endif
+
 static const char *TAG = "cfgsvc";
 
-#define MAX_CONN        CONFIG_BT_NIMBLE_MAX_CONNECTIONS
-#define NONCE_LEN       JCL_RPC_NONCE_LEN
-#define MAX_REQ         JCL_RPC_MAX_REQ
-#define MAX_RESP        JCL_RPC_MAX_RESP
-#define MAX_TABLES      8
-#define NUM_SLOTS       (MAX_CONN + 1) /* one assembling per connection + one in flight */
-#define MAX_TOKENS      96
-#define RPC_STACK       4096           /* bytes; ~2.1 KB measured peak (wifi.scan, config.set) */
+#define MAX_CONN   CONFIG_BT_NIMBLE_MAX_CONNECTIONS
+#define NONCE_LEN  JCL_RPC_NONCE_LEN
+#define MAX_REQ    JCL_RPC_MAX_REQ
+#define MAX_RESP   JCL_RPC_MAX_RESP
+#define MAX_TABLES 8
+#define NUM_SLOTS  (MAX_CONN + 1) /* one assembling per connection + one in flight */
+#define MAX_TOKENS 96
+/* bytes; ~2.1 KB measured peak (wifi.scan, config.set) */
+#ifndef JCL_RPC_STACK
+#define JCL_RPC_STACK 4096
+#endif
 
 #define ERR_PARSE       JCL_RPC_ERR_PARSE
 #define ERR_METHOD      JCL_RPC_ERR_METHOD
@@ -92,7 +101,7 @@ static uint8_t                 s_jobs_storage[NUM_SLOTS * sizeof(rpc_job_t)];
 /* Owned by the RPC task. */
 static char                    s_resp[MAX_RESP];
 static jsmntok_t               s_toks[MAX_TOKENS];
-static StackType_t             s_stack[RPC_STACK];
+static StackType_t             s_stack[JCL_RPC_STACK];
 static StaticTask_t            s_task;
 
 /* MQTT transport (RPC task only) */
@@ -684,5 +693,5 @@ bool jcl_rpc_submit_mqtt(const char *data, size_t len) {
 
 void jcl_rpc_start(void) {
     /* wifi.scan blocks for a few seconds; this task absorbs it. */
-    xTaskCreateStatic(rpc_task, "rpc", RPC_STACK, NULL, 4, s_stack, &s_task);
+    xTaskCreateStatic(rpc_task, "rpc", JCL_RPC_STACK, NULL, 4, s_stack, &s_task);
 }
